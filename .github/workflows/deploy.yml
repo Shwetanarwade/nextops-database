@@ -1,0 +1,53 @@
+name: deploy
+
+on:
+  push:
+    branches: [main]
+    paths: ["*.sql", "k8s/**", ".github/workflows/deploy.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # OIDC login to AWS, no stored access keys
+
+concurrency: deploy
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Connect to the cluster
+        run: |
+          aws eks update-kubeconfig --name nextops-dev
+          kubectl config set-context --current --namespace nextops
+      - name: Create the database password (first time only)
+        run: |
+          if [ -z "$(kubectl get secret postgres --ignore-not-found -o name)" ]; then
+            PASSWORD=$(openssl rand -hex 24)
+            kubectl create secret generic postgres \
+              --from-literal=password="$PASSWORD" \
+              --from-literal=url="postgresql://nextops:$PASSWORD@postgres:5432/nextops"
+          fi
+      - name: Deploy PostgreSQL
+        run: |
+          kubectl create configmap postgres-init --from-file=01-extensions.sql --from-file=02-telemetry.sql \
+            --dry-run=client -o yaml | kubectl apply -f -
+          kubectl apply -f k8s/postgres.yaml
+          kubectl rollout status deployment/postgres --timeout=180s
+      - name: Apply the SQL files
+        # A new database already ran them. This picks up later changes, so keep
+        # every statement safe to run twice (IF NOT EXISTS).
+        run: |
+          cat 01-extensions.sql 02-telemetry.sql |
+            kubectl exec -i deployment/postgres -- psql -h 127.0.0.1 -U nextops -d nextops -v ON_ERROR_STOP=1 --single-transaction
